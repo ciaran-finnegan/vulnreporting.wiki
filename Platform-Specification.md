@@ -111,18 +111,86 @@ graph TD
     DRFAPI -->|CSV/OData| PowerBI[Client BI Tools]
 ```
 
-## 7  Data Model (ER Diagram excerpt)
-```text
-Asset (id PK, hostname, ip, owner_id FK, criticality, tags JSONB)
-Vulnerability (id PK, plugin_id, asset_id FK, cvss, severity, first_seen, last_seen,
-              status, exploit_available BOOL, kev BOOL)
-MetricDefinition (id PK, slug UNIQUE, name, description, category, unit,
-                 targets JSONB, audiences JSONB, framework_map JSONB,
-                 config_yaml TEXT, version INT, updated_at, updated_by)
-MetricSnapshot (id PK, metric_id FK, period_start, period_end, granularity,
-               value NUMERIC, json_breakdown JSONB, collected_at)
-CollectorRun (id PK, started_at, finished_at, status, stats JSONB)
+## 7  Data Model (ER Diagram)
+
+### Entity-Relationship Diagram
+```mermaid
+erDiagram
+    Asset {
+        int id PK
+        string hostname
+        string ip
+        int owner_id FK
+        string criticality
+        jsonb tags
+    }
+    Vulnerability {
+        int id PK
+        int plugin_id
+        int asset_id FK
+        float cvss
+        string severity
+        date first_seen
+        date last_seen
+        string status
+        bool exploit_available
+        bool kev
+    }
+    MetricDefinition {
+        int id PK
+        string slug UNIQUE
+        string name
+        string description
+        string category
+        string unit
+        jsonb targets
+        jsonb audiences
+        jsonb framework_map
+        text config_yaml
+        int version
+        timestamp updated_at
+        string updated_by
+    }
+    MetricSnapshot {
+        int id PK
+        int metric_id FK
+        date period_start
+        date period_end
+        string granularity
+        numeric value
+        jsonb json_breakdown
+        timestamp collected_at
+    }
+    CollectorRun {
+        int id PK
+        timestamp started_at
+        timestamp finished_at
+        string status
+        jsonb stats
+    }
+
+    Asset ||--o{ Vulnerability : has
+    Asset ||--o{ MetricSnapshot : "is referenced in breakdowns"
+    Vulnerability }o--|| Asset : "belongs to"
+    MetricDefinition ||--o{ MetricSnapshot : has
+    MetricSnapshot }o--|| MetricDefinition : "for metric"
 ```
+
+### Data Model Relationships Explained
+- **Asset**: Represents a host or endpoint. Each asset can have multiple vulnerabilities.
+- **Vulnerability**: Linked to a single asset (`asset_id`). Contains details about the vulnerability, including severity, status, and whether it is known to be exploited (KEV).
+- **MetricDefinition**: Stores the definition and configuration for each metric, including calculation logic, targets, and framework mappings. Each metric has a unique slug.
+- **MetricSnapshot**: Stores the calculated value of a metric for a given period. Each snapshot references a `MetricDefinition` (`metric_id`). Snapshots may also include breakdowns by asset or other dimensions (in `json_breakdown`).
+- **CollectorRun**: Records each data ingestion run, including start/finish times and status. Used for auditing and troubleshooting.
+
+#### Key Relationships
+- An **Asset** can have many **Vulnerabilities** (one-to-many).
+- Each **Vulnerability** belongs to one **Asset** (many-to-one).
+- Each **MetricDefinition** can have many **MetricSnapshots** (one-to-many).
+- Each **MetricSnapshot** is for one **MetricDefinition** (many-to-one).
+- **CollectorRun** is independent but may be referenced in logs or for operational monitoring.
+
+This model supports extensibility (e.g., adding new metrics, assets, or vulnerability sources) and is designed for efficient querying and reporting.
 
 ## 8  Collector Implementation Details
 * Management command `collect_nessus --since <timestamp>`
@@ -259,6 +327,442 @@ calculation:
 * **Refresh**: DirectQuery for ≤1 M rows else Import with 3× daily refresh.
 
 > Dev Notes: UI widgets reference metrics via `slug`. Adding a new metric auto-lists it in widget picker.
+
+---
+
+## 18 Implementation Guide
+
+This section provides additional technical details to assist the development team in implementing the application.
+
+### 18.1 Technology Stack
+
+| Component | Technology | Version | Notes |
+|-----------|------------|---------|-------|
+| **Backend** | Django / Django REST Framework | 4.2+ | Core API and business logic |
+| **Database** | PostgreSQL | 15+ | Production database with JSONB support |
+| **Cache** | Redis | 7+ | For API caching and Celery broker |
+| **Task Queue** | Celery | 5+ | Async task processing (metric calculations) |
+| **Frontend** | React | 18+ | With TypeScript and Tailwind CSS |
+| **State Management** | Redux Toolkit | 1.9+ | Application state management |
+| **Charting** | Recharts | 2.5+ | Data visualization components |
+| **Authentication** | Django REST Auth + JWT | - | User authentication |
+| **API Spec** | OpenAPI 3.0 | - | API documentation |
+| **Containerization** | Docker | - | Development and production environments |
+| **Orchestration** | Kubernetes / Helm | - | Production deployment |
+
+### 18.2 Development Environment Setup
+
+```yaml
+# docker-compose.yml for local development
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15
+    environment:
+      - POSTGRES_DB=vulnmetrics
+      - POSTGRES_USER=vulnmetrics
+      - POSTGRES_PASSWORD=devpassword
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    ports:
+      - "5432:5432"
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  web:
+    build: 
+      context: ./backend
+    command: python manage.py runserver 0.0.0.0:8000
+    volumes:
+      - ./backend:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+      - redis
+    environment:
+      - DATABASE_URL=postgres://vulnmetrics:devpassword@db:5432/vulnmetrics
+      - REDIS_URL=redis://redis:6379/0
+      - DEBUG=True
+      - SECRET_KEY=devsecretkey
+      - ALLOWED_HOSTS=localhost,127.0.0.1
+
+  worker:
+    build:
+      context: ./backend
+    command: celery -A vulnmetrics worker -l info
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - web
+      - redis
+    environment:
+      - DATABASE_URL=postgres://vulnmetrics:devpassword@db:5432/vulnmetrics
+      - REDIS_URL=redis://redis:6379/0
+
+  beat:
+    build:
+      context: ./backend
+    command: celery -A vulnmetrics beat -l info
+    volumes:
+      - ./backend:/app
+    depends_on:
+      - web
+      - redis
+    environment:
+      - DATABASE_URL=postgres://vulnmetrics:devpassword@db:5432/vulnmetrics
+      - REDIS_URL=redis://redis:6379/0
+
+  frontend:
+    build:
+      context: ./frontend
+    command: npm start
+    volumes:
+      - ./frontend:/app
+      - node_modules:/app/node_modules
+    ports:
+      - "3000:3000"
+    environment:
+      - REACT_APP_API_URL=http://localhost:8000/api/v1
+    depends_on:
+      - web
+
+volumes:
+  postgres_data:
+  node_modules:
+```
+
+### 18.3 Database Migration Strategy
+
+1. Initial schema creation with Django migrations:
+```bash
+python manage.py makemigrations core metrics collector
+python manage.py migrate
+```
+
+2. Data seeding for development:
+```bash
+python manage.py loaddata initial_metric_definitions
+python manage.py seed_test_data --assets 100 --vulns 500
+```
+
+3. Production migration strategy:
+   - Use Django migrations for schema changes
+   - Database backups before migrations
+   - Zero-downtime migrations for schema changes using pg_repack
+   - Migration applied in CI/CD pipeline with rollback plan
+
+### 18.4 API Contracts
+
+#### Asset API
+```
+GET /api/v1/assets/
+```
+Parameters:
+- `hostname` (filter by hostname, supports wildcards)
+- `ip` (filter by IP address)
+- `owner_id` (filter by owner)
+- `criticality` (filter by criticality level)
+- `tags` (filter by tags)
+- `page`, `page_size` (pagination)
+
+Response:
+```json
+{
+  "count": 125,
+  "next": "http://example.com/api/v1/assets/?page=2",
+  "previous": null,
+  "results": [
+    {
+      "id": 1,
+      "hostname": "web-server-01.example.com",
+      "ip": "10.0.0.1",
+      "owner": {
+        "id": 3,
+        "name": "Web Team"
+      },
+      "criticality": "high",
+      "tags": {
+        "environment": "production",
+        "region": "us-east",
+        "category": "web-server"
+      },
+      "vulnerability_count": 7,
+      "last_scan": "2025-05-01T14:30:00Z"
+    },
+    // ... more assets
+  ]
+}
+```
+
+#### Vulnerability API
+```
+GET /api/v1/vulnerabilities/
+```
+Parameters:
+- `asset_id` (filter by asset)
+- `severity` (filter by severity: critical, high, medium, low)
+- `status` (filter by status: open, closed, in_progress)
+- `kev` (filter by Known Exploited Vulnerability, boolean)
+- `first_seen_after`, `first_seen_before` (filter by detection date)
+- `page`, `page_size` (pagination)
+
+Response:
+```json
+{
+  "count": 500,
+  "next": "http://example.com/api/v1/vulnerabilities/?page=2",
+  "previous": null,
+  "results": [
+    {
+      "id": 42,
+      "plugin_id": "CVE-2025-1234",
+      "asset": {
+        "id": 1,
+        "hostname": "web-server-01.example.com"
+      },
+      "cvss": 9.8,
+      "severity": "critical",
+      "first_seen": "2025-05-01T12:00:00Z",
+      "last_seen": "2025-05-02T12:00:00Z",
+      "status": "open",
+      "exploit_available": true,
+      "kev": true,
+      "description": "Remote code execution vulnerability in OpenSSL",
+      "remediation": "Update to OpenSSL version 3.2.1 or later"
+    },
+    // ... more vulnerabilities
+  ]
+}
+```
+
+#### Metrics API
+```
+GET /api/v1/metrics/
+```
+Parameters:
+- `slug` (filter by metric slug)
+- `category` (filter by category: exposure, remediation, risk)
+- `period_start`, `period_end` (filter by time period)
+- `granularity` (daily, weekly, monthly, quarterly)
+- `audience` (filter by target audience)
+- `format` (json, csv)
+
+Response:
+```json
+{
+  "count": 15,
+  "results": [
+    {
+      "slug": "open_crit_vulns",
+      "name": "Open Critical Vulnerabilities",
+      "value": 12,
+      "period_start": "2025-05-01T00:00:00Z",
+      "period_end": "2025-05-08T00:00:00Z",
+      "granularity": "weekly",
+      "target": 0,
+      "trend": "+5 from previous period",
+      "breakdown": {
+        "by_business_unit": [
+          {"name": "Engineering", "value": 7},
+          {"name": "Marketing", "value": 3},
+          {"name": "Operations", "value": 2}
+        ]
+      },
+      "collected_at": "2025-05-08T12:00:00Z"
+    },
+    // ... more metrics
+  ]
+}
+```
+
+```
+GET /api/v1/metrics/<slug>/trend/
+```
+Parameters:
+- `period_start`, `period_end` (filter by time period)
+- `granularity` (daily, weekly, monthly, quarterly)
+
+Response:
+```json
+{
+  "slug": "open_crit_vulns",
+  "name": "Open Critical Vulnerabilities",
+  "points": [
+    {"period_start": "2025-04-01T00:00:00Z", "period_end": "2025-04-07T23:59:59Z", "value": 7},
+    {"period_start": "2025-04-08T00:00:00Z", "period_end": "2025-04-14T23:59:59Z", "value": 10},
+    {"period_start": "2025-04-15T00:00:00Z", "period_end": "2025-04-21T23:59:59Z", "value": 8},
+    {"period_start": "2025-04-22T00:00:00Z", "period_end": "2025-04-28T23:59:59Z", "value": 15},
+    {"period_start": "2025-04-29T00:00:00Z", "period_end": "2025-05-05T23:59:59Z", "value": 12}
+  ],
+  "target": 0
+}
+```
+
+### 18.5 Authentication & Authorization Implementation
+
+Authentication is implemented using JWT tokens:
+
+1. Login flow:
+```
+POST /api/v1/auth/token/
+Content-Type: application/json
+
+{
+  "username": "user@example.com",
+  "password": "password123"
+}
+
+Response:
+{
+  "access": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...",
+  "refresh": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9..."
+}
+```
+
+2. API key generation for BI tools:
+```
+POST /api/v1/auth/api-key/
+Authorization: Bearer <jwt_token>
+Content-Type: application/json
+
+{
+  "name": "Power BI Connection",
+  "expires_at": "2026-05-10T00:00:00Z"
+}
+
+Response:
+{
+  "id": "f0e9d8c7-b6a5-4321-9876-543210fedcba",
+  "key": "vr_f0e9d8c7b6a5432198765432",
+  "name": "Power BI Connection",
+  "created_at": "2025-05-10T15:30:00Z",
+  "expires_at": "2026-05-10T00:00:00Z"
+}
+```
+
+3. API Key usage:
+```
+GET /api/v1/metrics/
+X-API-Key: vr_f0e9d8c7b6a5432198765432
+```
+
+4. RBAC implementation using Django's permissions system:
+   - `board` role: read-only access to executive metrics
+   - `risk_committee` role: access to compliance and risk metrics
+   - `secops` role: full access to vulnerability data and metrics
+   - `patch_team` role: access to remediation workflows
+   - `owner` role: access to own assets
+   - `admin` role: full system access including metric definitions
+
+### 18.6 Nessus Data Collection Implementation
+
+1. Collector service configuration:
+```python
+# settings.py
+NESSUS_CONFIG = {
+    'api_url': 'https://nessus.example.com/api/v2',
+    'access_key': os.environ.get('NESSUS_ACCESS_KEY'),
+    'secret_key': os.environ.get('NESSUS_SECRET_KEY'),
+    'verify_ssl': True,
+    'page_size': 100,
+    'rate_limit': 30,  # requests per minute
+}
+```
+
+2. Collection task implementation:
+```python
+# collector/tasks.py
+@app.task(bind=True, max_retries=3, default_retry_delay=300)
+def collect_nessus_data(self, since=None):
+    collector_run = CollectorRun.objects.create(
+        started_at=timezone.now(),
+        status='running',
+        stats={'processed': 0, 'new': 0, 'updated': 0}
+    )
+    
+    try:
+        # Initialize Nessus client
+        client = NessusClient()
+        
+        # Set default since timestamp if not provided
+        if not since:
+            since = timezone.now() - timedelta(days=1)
+            
+        # Query Nessus for vulnerabilities
+        scans = client.get_scans(since=since)
+        
+        for scan in scans:
+            # Process scan results
+            process_scan_results(scan, collector_run)
+            
+        # Update stats and status
+        collector_run.status = 'completed'
+        collector_run.finished_at = timezone.now()
+        collector_run.save()
+        
+        # Trigger metric calculation
+        calculate_metrics.delay()
+        
+    except Exception as e:
+        collector_run.status = 'failed'
+        collector_run.finished_at = timezone.now()
+        collector_run.stats['error'] = str(e)
+        collector_run.save()
+        
+        # Retry with exponential backoff
+        raise self.retry(exc=e)
+```
+
+### 18.7 Sample Data
+
+For development purposes, a sample dataset is available with:
+
+- 100 sample assets across different business units and criticality levels
+- 500 vulnerabilities with various severities and statuses
+- Pre-configured metric definitions for all metrics in section 16
+- Sample metric snapshots for the past 90 days
+
+Sample data can be loaded using:
+```bash
+python manage.py loaddata sample_data
+```
+
+### 18.8 Implementation Sequence
+
+The recommended implementation sequence is:
+
+1. **Phase 1: Core Data Model and API (4 weeks)**
+   - Set up project structure and development environment
+   - Implement database models and migrations
+   - Create basic CRUD API endpoints
+   - Implement authentication and authorization
+   - Add unit and integration tests
+
+2. **Phase 2: Data Collection and Metric Engine (3 weeks)**
+   - Implement Nessus data collector
+   - Build metric calculation engine
+   - Create metric definition management
+   - Set up Celery for async tasks
+   - Add scheduler for regular collection
+
+3. **Phase 3: API Enhancement and Frontend (4 weeks)**
+   - Enhance API with filtering and pagination
+   - Implement OData endpoint for BI integration
+   - Develop React frontend components
+   - Build dashboard views for different personas
+   - Create charts and data visualizations
+
+4. **Phase 4: Testing and Deployment (2 weeks)**
+   - End-to-end testing
+   - Performance testing and optimization
+   - Documentation
+   - Set up CI/CD pipeline
+   - Create Kubernetes deployment configuration
 
 ---
 
