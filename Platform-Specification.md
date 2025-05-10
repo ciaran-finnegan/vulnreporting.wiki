@@ -122,7 +122,6 @@ erDiagram
         string ip
         int owner_id FK
         string criticality
-        jsonb tags
     }
     Vulnerability {
         int id PK
@@ -133,23 +132,14 @@ erDiagram
         date first_seen
         date last_seen
         string status
-        bool exploit_available
-        bool kev
     }
     MetricDefinition {
         int id PK
-        string slug UNIQUE
+        string slug
         string name
         string description
         string category
         string unit
-        jsonb targets
-        jsonb audiences
-        jsonb framework_map
-        text config_yaml
-        int version
-        timestamp updated_at
-        string updated_by
     }
     MetricSnapshot {
         int id PK
@@ -158,22 +148,17 @@ erDiagram
         date period_end
         string granularity
         numeric value
-        jsonb json_breakdown
-        timestamp collected_at
     }
     CollectorRun {
         int id PK
         timestamp started_at
         timestamp finished_at
         string status
-        jsonb stats
     }
 
-    Asset ||--o{ Vulnerability : has
-    Asset ||--o{ MetricSnapshot : "is referenced in breakdowns"
+    Asset ||--o{ Vulnerability : "has"
+    MetricDefinition ||--o{ MetricSnapshot : "has"
     Vulnerability }o--|| Asset : "belongs to"
-    MetricDefinition ||--o{ MetricSnapshot : has
-    MetricSnapshot }o--|| MetricDefinition : "for metric"
 ```
 
 ### Data Model Relationships Explained
