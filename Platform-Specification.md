@@ -177,6 +177,73 @@ erDiagram
 
 This model supports extensibility (e.g., adding new metrics, assets, or vulnerability sources) and is designed for efficient querying and reporting.
 
+### Data Retention Strategy
+
+To optimize database performance and storage while maintaining all necessary historical data, the following data retention approach will be implemented:
+
+#### Vulnerability Data Retention
+
+1. **Retain in primary Vulnerability table**:
+   - All current open vulnerabilities (regardless of age)
+   - Recently closed vulnerabilities (last 90 days)
+   - Critical and high severity closed vulnerabilities (last 180 days)
+   - Essential lifecycle timestamps (first_seen, last_seen, closed_at)
+
+2. **Archive to summary storage**:
+   - Closed medium/low vulnerabilities older than 90 days
+   - Move to Vulnerability_Archive table with minimal context data
+   - Implement monthly purge process for archived data older than 1 year
+
+3. **Additional tables needed**:
+   ```mermaid
+   erDiagram
+       Vulnerability_Archive {
+           int id PK
+           int original_vuln_id FK
+           int asset_id FK
+           string plugin_id
+           string severity
+           date first_seen
+           date closed_at
+           timestamp archived_at
+       }
+   ```
+
+4. **Implementation approach**:
+   - Automated monthly archiving task using Celery
+   - Database partitioning for Vulnerability table (by quarter)
+   - Summary-only storage of aged vulnerability data:
+     ```sql
+     INSERT INTO vulnerability_archive 
+     SELECT id, id as original_vuln_id, asset_id, plugin_id, severity, 
+            first_seen, closed_at, CURRENT_TIMESTAMP
+     FROM vulnerability 
+     WHERE status = 'closed' 
+       AND severity IN ('medium', 'low')
+       AND closed_at < NOW() - INTERVAL '90 days';
+     
+     DELETE FROM vulnerability
+     WHERE status = 'closed' 
+       AND severity IN ('medium', 'low')
+       AND closed_at < NOW() - INTERVAL '90 days';
+     ```
+
+#### Metric Data Preservation
+
+Since MetricSnapshot records contain the distilled analysis of vulnerability data, they serve as the historical record for reporting purposes:
+
+1. **Complete retention of MetricSnapshot data**:
+   - All metric snapshots preserved indefinitely (or per data retention policy)
+   - Enables full historical reporting without keeping all raw vulnerability data
+   - Supports comparison, trending, and compliance reporting
+
+2. **Snapshot granularity optimizations**:
+   - Daily snapshots: Retain for 90 days
+   - Weekly snapshots: Retain for 1 year
+   - Monthly/quarterly snapshots: Retain indefinitely
+
+This approach ensures compliance with requirements for historical trending while significantly reducing database size and improving query performance on the active Vulnerability table.
+
 ## 8  Collector Implementation Details
 * Management command `collect_nessus --since <timestamp>`
 * Tenable API pagination handled with cursor.
